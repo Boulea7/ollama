@@ -2880,6 +2880,45 @@ func TestLoadedContextLength(t *testing.T) {
 	}
 }
 
+func TestFittedLoadWithoutContextMeasurement(t *testing.T) {
+	for _, failure := range []string{"unavailable", "timeout", "canceled"} {
+		t.Run(failure, func(t *testing.T) {
+			t.Setenv("OLLAMA_LOAD_TIMEOUT", "250ms")
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/health" {
+					fmt.Fprint(w, `{"status":"ok"}`)
+					return
+				}
+				switch failure {
+				case "unavailable":
+					w.WriteHeader(http.StatusServiceUnavailable)
+					fmt.Fprint(w, `{"default_generation_settings":{"n_ctx":8192}}`)
+				case "canceled":
+					cancel()
+				case "timeout":
+					<-r.Context().Done()
+				}
+			}))
+			defer srv.Close()
+			s := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port, cmd: &exec.Cmd{}}
+			s.launch.config.FitContext = true
+			s.options.NumCtx = 4096
+			_, err := s.Load(ctx, ml.SystemInfo{}, nil, true)
+			if failure == "canceled" {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("canceled load returned %v", err)
+				}
+				return
+			}
+			if err != nil || ctx.Err() != nil || FittedContextLength(s) != 0 || s.ContextLength() != 4096 {
+				t.Fatalf("want unknown fit and safe prompt limit, got fit=%d limit=%d err=%v ctx=%v", FittedContextLength(s), s.ContextLength(), err, ctx.Err())
+			}
+		})
+	}
+}
+
 func TestAppendContextShiftArgs(t *testing.T) {
 	opts := api.DefaultOptions()
 	opts.NumKeep = 4

@@ -157,6 +157,7 @@ type llamaServerRunner struct {
 	gpuLayerOverflow   int    // number of GPU-selected layers partially overflowed to CPU
 	status             *StatusWriter
 	options            api.Options
+	contextUnknown     bool // /props failed, so options still holds the safe prompt limit
 	modelPath          string
 	// mediaMarker must match the LLAMA_MEDIA_MARKER value passed to llama-server.
 	// llama.cpp randomizes this by default; Ollama renders stable [img-N] markers
@@ -468,6 +469,15 @@ func contextShiftPromptLimit(numCtx, numKeep int) int {
 
 func (s *llamaServerRunner) ContextLength() int {
 	return s.options.NumCtx
+}
+
+// FittedContextLength excludes the fallback prompt limit when /props failed.
+// Only a measured short context should trigger eviction.
+func FittedContextLength(s LlamaServer) int {
+	if r, ok := s.(*llamaServerRunner); ok && r.contextUnknown {
+		return 0
+	}
+	return s.ContextLength()
 }
 
 // FindLlamaServer locates the llama-server binary in lib/ollama/.
@@ -1299,7 +1309,12 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 		if requireFull && cpuOnly {
 			return nil, ErrLoadRequiredFull
 		}
-		if numCtx, err := s.loadedContextLength(ctx); err != nil {
+		numCtx, err := s.loadedContextLength(ctx)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		s.contextUnknown = err != nil
+		if err != nil {
 			slog.Warn("could not read the fitted context length, using the minimum", "num_ctx", s.options.NumCtx, "error", err)
 		} else {
 			slog.Info("fitted context to available memory", "num_ctx", numCtx, "min_num_ctx", s.options.NumCtx)
@@ -1332,6 +1347,8 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 
 // loadedContextLength returns the context each request gets.
 func (s *llamaServerRunner) loadedContextLength(ctx context.Context) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, min(5*time.Second, envconfig.LoadTimeout()))
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/props", s.port), nil)
 	if err != nil {
 		return 0, err
@@ -1342,6 +1359,9 @@ func (s *llamaServerRunner) loadedContextLength(ctx context.Context) (int, error
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("reading /props: %s", resp.Status)
+	}
 	var props struct {
 		Settings struct {
 			NumCtx int `json:"n_ctx"`

@@ -42,9 +42,10 @@ type LlmRequest struct {
 	// evict-all-and-retry. Prevents infinite retry on persistent load failures.
 	oomRetryAttempted bool
 
-	// A short fit can retry once with more GPU memory and fitting still enabled.
+	// A short fit can retry once, and only while its target is idle.
 	fitRetryAttempted bool
 	evict             *runnerRef
+	evictIdleOnly     bool
 
 	// numCtxAuto is true when no request, model or environment setting chose
 	// NumCtx. For llama-server it is then the minimum context to fit.
@@ -404,6 +405,19 @@ func (s *Scheduler) processPending(ctx context.Context) {
 				}
 				// Trigger an expiration to unload once it's done
 				runnerToExpire.refMu.Lock()
+				// Closing a short fit can take time. Don't wait on a chat that
+				// became busy, or evict it for a request that went away.
+				if pending.evictIdleOnly && runnerToExpire == pending.evict {
+					if err := pending.ctx.Err(); err != nil {
+						runnerToExpire.refMu.Unlock()
+						pending.errCh <- err
+						break
+					}
+					if runnerToExpire.refCount != 0 || runnerToExpire.model.Load() == nil {
+						runnerToExpire.refMu.Unlock()
+						continue
+					}
+				}
 				slog.Debug("resetting model to expire immediately to make room", "runner", runnerToExpire, "refCount", runnerToExpire.refCount)
 				if runnerToExpire.expireTimer != nil {
 					runnerToExpire.expireTimer.Stop()
@@ -593,6 +607,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	var fitContext bool
 	var residents, chats []*runnerRef
 	req.evict = nil
+	req.evictIdleOnly = false
 
 	if llama == nil {
 		var err error
@@ -628,9 +643,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			if len(residents) > 0 {
 				// Prefer the new chat's full context over keeping another chat loaded.
 				// Let llama-server fit alongside embedding models between searches.
-				predictedCtx, predictedForLoad, candidates := minCtx, minVRAM, residents
+				predictedCtx, predictedForLoad := minCtx, minVRAM
 				if fitContext && len(chats) > 0 {
-					predictedCtx, predictedForLoad, candidates = maxCtx, maxVRAM, chats
+					predictedCtx, predictedForLoad = maxCtx, maxVRAM
 				}
 				predictedForLoad += batchMemory
 				evict := predictedForLoad > freeMemory*80/100
@@ -649,7 +664,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					"system_limited", systemLimited)
 				if evict {
 					s.loadedMu.Unlock()
-					req.evict = pickRunnerToUnload(candidates, false)
+					req.evict = pickRunnerToUnload(residents, false)
 					return true
 				}
 			}
@@ -719,38 +734,40 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, requireFull)
 	// The estimate can be low even when all layers are on the GPU.
 	if err == nil && fitContext && !req.fitRetryAttempted && len(chats) > 0 {
-		fitted := llama.ContextLength()
+		fitted := llm.FittedContextLength(llama)
 		if fitted > 0 && fitted < modelTrainContext(f) {
 			req.evict = pickRunnerToUnload(chats, true)
 		}
 		if req.evict != nil {
-			slog.Info("retrying short fit after evicting idle chat", "num_ctx", fitted, "max_ctx", modelTrainContext(f))
+			if !s.discardLoading() {
+				req.errCh <- context.Canceled
+				return false
+			}
+			slog.Info("retrying for a larger context", "num_ctx", fitted, "max_ctx", modelTrainContext(f))
 			req.fitRetryAttempted = true
-			err = llm.ErrLoadRequiredFull
+			req.evictIdleOnly = true
+			return true
 		}
 	}
 	if err != nil {
 		if errors.Is(err, llm.ErrLoadRequiredFull) {
 			// A fitted llama-server has already committed to its placement.
 			if fitContext || !requireFull {
-				s.activeLoading.Close()
-				s.activeLoading = nil
+				s.discardLoading()
 			}
 			if !requireFull {
-				// No other models loaded, yet we still don't fit, so report an error
 				slog.Info("model is too large for system memory", "requireFull", requireFull)
 				req.errCh <- err
 				return false
 			}
-			if req.evict == nil && len(residents) > 0 {
+			if len(residents) > 0 {
 				req.evict = pickRunnerToUnload(residents, false)
 			}
 			return true
 		}
 
 		slog.Warn("Load failed", "model", req.model.ModelPath, "error", err)
-		s.activeLoading.Close()
-		s.activeLoading = nil
+		s.discardLoading()
 
 		s.loadedMu.Lock()
 		loadedCount := len(s.loaded)
@@ -862,6 +879,19 @@ iGPUScan:
 	return false
 }
 
+// discardLoading returns false if shutdown already took the loading runner.
+func (s *Scheduler) discardLoading() bool {
+	s.loadedMu.Lock()
+	active := s.activeLoading
+	s.activeLoading = nil
+	s.loadedMu.Unlock()
+	if active == nil {
+		return false
+	}
+	active.Close()
+	return true
+}
+
 // canFitContext reports whether llama-server may pick the largest context that
 // fits. Out-of-memory retries and models split with num_gpu keep a fixed size.
 func (req *LlmRequest) canFitContext(f *gguf.Model) bool {
@@ -897,7 +927,9 @@ func limitFit(gpus []ml.DeviceInfo, predicted, available uint64, systemLimited b
 // Only runners on the selected devices can free discrete GPU memory.
 func (s *Scheduler) residentsForLoadLocked(gpus []ml.DeviceInfo) (residents, chats []*runnerRef) {
 	for _, r := range s.loaded {
-		if len(r.gpus) > 0 && !slices.ContainsFunc(gpus, func(g ml.DeviceInfo) bool {
+		// A CPU-only llama-server reports an empty device list. A nil list
+		// means the runner's placement is unknown.
+		if r.gpus != nil && !slices.ContainsFunc(gpus, func(g ml.DeviceInfo) bool {
 			return g.Integrated || slices.Contains(r.gpus, g.DeviceID)
 		}) {
 			continue

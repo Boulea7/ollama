@@ -381,6 +381,8 @@ func TestSchedFittedContextBesideAnotherModel(t *testing.T) {
 		wantEvict bool
 	}{
 		{"full context", "completion", 131072, false, false},
+		{"unknown fit", "completion", 0, false, false},
+		{"measured minimum", "completion", 4096, false, true},
 		{"short fit beside idle chat", "completion", 58368, false, true},
 		{"short fit beside busy chat", "completion", 58368, true, false},
 		{"short fit beside embedding", "embedding", 58368, false, false},
@@ -419,6 +421,88 @@ func TestSchedFittedContextBesideAnotherModel(t *testing.T) {
 	}
 }
 
+func TestSchedAutomaticFitPrefersIdleResident(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_OVERHEAD", "0")
+	t.Setenv("OLLAMA_NUM_PARALLEL", "1")
+	t.Setenv("LLAMA_ARG_FIT", "on")
+	gpu := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, TotalMemory: 8 << 30, FreeMemory: 2304 << 20}
+	s := InitScheduler(t.Context())
+	chat := &Model{Config: model.ConfigV2{Capabilities: []string{"completion"}}}
+	embed := &Model{Config: model.ConfigV2{Capabilities: []string{"embedding"}}}
+	s.loaded["busy"] = withModel(&runnerRef{gpus: []ml.DeviceID{gpu.DeviceID}, refCount: 1}, chat)
+	s.loaded["idle"] = withModel(&runnerRef{gpus: []ml.DeviceID{gpu.DeviceID}, vramSize: 1 << 30}, embed)
+
+	// Full context needs 2 GiB plus 1 GiB of headroom. Evicting the idle
+	// embedding frees enough space without waiting for the chat to finish.
+	b := newScenarioRequestWithContext(t, t.Context(), "next", 0, nil, nil, 131072)
+	defer b.ctxDone()
+	s.newServerFn = b.newServer
+	b.req.opts.NumCtx, b.req.numCtxAuto = 4096, true
+	require.True(t, s.load(b.req, ml.SystemInfo{}, []ml.DeviceInfo{gpu}, true))
+	require.Same(t, s.loaded["idle"], b.req.evict)
+}
+
+func TestSchedShortFitRechecksIdleChat(t *testing.T) {
+	t.Setenv("OLLAMA_NUM_PARALLEL", "1")
+	t.Setenv("OLLAMA_MAX_LOADED_MODELS", "2")
+	t.Setenv("OLLAMA_GPU_OVERHEAD", "0")
+	t.Setenv("LLAMA_ARG_FIT", "on")
+	for _, event := range []string{"chat reused", "request canceled"} {
+		t.Run(event, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			s := InitScheduler(ctx)
+			s.getGpuFn, s.getSystemInfoFn = getGpuFn, getSystemInfoFn
+			prior := withModel(&runnerRef{llama: &mockLlm{}, sessionDuration: time.Minute}, &Model{Config: model.ConfigV2{Capabilities: []string{"completion"}}})
+			s.loaded["prior"] = prior
+
+			b := newScenarioRequestWithContext(t, ctx, "next", 0, nil, nil, 131072)
+			defer b.ctxDone()
+			b.req.opts.NumCtx, b.req.numCtxAuto = 4096, true
+			b.srv.contextLength = 58368
+			started, release := make(chan struct{}), make(chan struct{})
+			b.srv.closeStarted, b.srv.closeRelease = started, release
+			s.newServerFn = b.newServer
+			go s.processPending(ctx)
+			s.pendingReqCh <- b.req
+			select {
+			case <-started:
+			case <-ctx.Done():
+				close(release)
+				t.Fatal("expected a short fit retry")
+			}
+
+			// Shutdown must no longer see the discarded process.
+			s.loadedMu.Lock()
+			loading := s.activeLoading
+			s.loadedMu.Unlock()
+			if event == "request canceled" {
+				b.ctxDone()
+			} else {
+				prior.refMu.Lock()
+				prior.refCount++
+				prior.refMu.Unlock()
+			}
+			b.srv = &mockLlm{contextLength: 58368}
+			close(release)
+			require.Nil(t, loading)
+			select {
+			case runner := <-b.req.successCh:
+				require.Equal(t, "chat reused", event)
+				require.Same(t, b.srv, runner.llama)
+			case err := <-b.req.errCh:
+				require.Equal(t, "request canceled", event)
+				require.ErrorIs(t, err, context.Canceled)
+			case <-s.expiredCh:
+				t.Fatal("short fit expired the prior chat")
+			case <-ctx.Done():
+				t.Fatal("short fit blocked the request")
+			}
+			require.Equal(t, time.Minute, prior.sessionDuration)
+		})
+	}
+}
+
 func TestSchedPinnedChatOnlyEvictsForSameGPU(t *testing.T) {
 	t.Setenv("OLLAMA_GPU_OVERHEAD", "0")
 	t.Setenv("OLLAMA_NUM_PARALLEL", "1")
@@ -434,6 +518,7 @@ func TestSchedPinnedChatOnlyEvictsForSameGPU(t *testing.T) {
 			s := InitScheduler(t.Context())
 			prior := &Model{Config: model.ConfigV2{Capabilities: []string{"completion"}}}
 			s.loaded["other"] = withModel(&runnerRef{gpus: []ml.DeviceID{gpus[1].DeviceID}}, prior)
+			s.loaded["cpu"] = withModel(&runnerRef{gpus: []ml.DeviceID{}}, prior)
 			if sameGPU {
 				s.loaded["same"] = withModel(&runnerRef{gpus: []ml.DeviceID{gpus[0].DeviceID}, sessionDuration: time.Minute}, prior)
 			}
