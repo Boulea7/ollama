@@ -47,7 +47,7 @@ Please refer to the [GPU docs](./gpu.mdx).
 
 ## How can I specify the context window size?
 
-Ollama chooses the [context length](/context-length) automatically. For llama.cpp models, it uses the largest window that fits in GPU memory.
+By default, Ollama chooses the [context length](/context-length) based on available memory and the model's limits.
 
 This can be overridden with the `OLLAMA_CONTEXT_LENGTH` environment variable. For example, to set the default context window to 8K, use:
 

@@ -4,18 +4,20 @@ title: Context length
 
 Context length is the maximum number of tokens that the model has access to in memory.
 
-For llama.cpp models, Ollama automatically fits the context length to the free memory reported by the GPU, up to the model's maximum. The minimum is 16k tokens when the request includes tools and 4k otherwise. If the minimum doesn't fit, part of the model may run on the CPU.
+By default, Ollama tries to use the largest context that fits in available GPU memory, up to the model's maximum.
+
+For most local models, Ollama aims for at least 4,096 tokens, or 16,384 when a request includes tools. If the minimum doesn't fit on the GPU, part of the model may run on the CPU.
 
 Adding tools to a chat may cause Ollama to reload the model with a larger context. Later requests can reuse that larger context even without tools.
 
-MLX models grow their cache as needed. The context length shown for MLX is a recommendation based on GPU memory or your explicit setting. Adding tools does not change it.
-
-To see the context length a loaded model is using, run `ollama ps`:
+Run `ollama ps` and check the `CONTEXT` column for each loaded model.
 
 ```
 NAME             ID              SIZE      PROCESSOR    CONTEXT    UNTIL
 gemma4:latest    c6eb396dbd59    9.6 GB    100% GPU     131072     2 minutes from now
 ```
+
+Some models allocate memory as the conversation grows. For these models, `CONTEXT` shows a recommended length unless you set one yourself.
 
 Tasks which require large context like web search, agents, and coding tools work best with at least 64000 tokens. If `CONTEXT` is lower than that, use a smaller model or free up GPU memory.
 
