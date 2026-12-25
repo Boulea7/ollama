@@ -308,8 +308,9 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 		{name: "beside chat model with room for full context and per-GPU targets", loaded: chat, total: 12, free: 2304 << 20, gpus: 2, numGPU: -1, wantFit: true},
 		{name: "beside chat model without room for explicit context", loaded: chat, total: 8, free: 1 * format.GigaByte, gpus: 1, fixedCtx: 131072, numGPU: -1, wantEvict: true},
 		{name: "beside chat model without room for minimum", loaded: chat, total: 8, free: 32 << 20, gpus: 1, numGPU: -1, wantEvict: true},
-		{name: "keep embedding model when only the minimum fits", loaded: embedding, total: 8, free: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true},
-		{name: "explicit logical batch keeps embedding model", loaded: embedding, total: 8, free: 2 << 30, gpus: 1, numGPU: -1, numBatch: 2048, wantFit: true},
+		{name: "evict embedding model when only the minimum fits", loaded: embedding, total: 8, free: format.GigaByte, gpus: 1, numGPU: -1, wantEvict: true},
+		{name: "keep embedding model for an explicit smaller context", loaded: embedding, total: 8, free: format.GigaByte, gpus: 1, fixedCtx: 8192, numGPU: -1},
+		{name: "explicit logical batch leaves room for full context beside embedding model", loaded: embedding, total: 8, free: 3328 << 20, gpus: 1, numGPU: -1, numBatch: 2048, wantFit: true},
 		{name: "shared memory with free ram", total: 8, free: 8 * format.GigaByte, systemFree: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 800 * format.MegaByte},
 		{name: "shared memory leaves headroom after the reservation", total: 122, free: 115 * format.GibiByte, systemFree: 115 * format.GibiByte, overhead: 44 * format.GibiByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 71 * format.GibiByte * 80 / 100},
 		{name: "shared memory without free ram", total: 8, free: 8 * format.GigaByte, systemFree: 50 * format.MegaByte, gpus: 1, numGPU: -1, wantFree: 40 * format.MegaByte},
@@ -385,7 +386,9 @@ func TestSchedFittedContextBesideAnotherModel(t *testing.T) {
 		{"measured minimum", "completion", 4096, false, true},
 		{"short fit beside idle chat", "completion", 58368, false, true},
 		{"short fit beside busy chat", "completion", 58368, true, false},
-		{"short fit beside embedding", "embedding", 58368, false, false},
+		{"full context beside embedding", "embedding", 131072, false, false},
+		{"short fit beside idle embedding", "embedding", 58368, false, true},
+		{"short fit beside busy embedding", "embedding", 58368, true, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s := InitScheduler(t.Context())
@@ -411,7 +414,7 @@ func TestSchedFittedContextBesideAnotherModel(t *testing.T) {
 				require.Nil(t, s.activeLoading)
 				require.False(t, req.oomRetryAttempted, "retry should still fit the context")
 
-				// Even if another idle chat remains, retry a successful fit only once.
+				// Even if another idle model remains, retry a successful fit only once.
 				s.loaded["prior"] = withModel(&runnerRef{gpus: []ml.DeviceID{gpu.DeviceID}}, prior)
 				scenario.srv = &mockLlm{contextLength: tt.fitted}
 				require.False(t, s.load(req, ml.SystemInfo{}, []ml.DeviceInfo{gpu}, true))

@@ -405,7 +405,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 				}
 				// Trigger an expiration to unload once it's done
 				runnerToExpire.refMu.Lock()
-				// Closing a short fit can take time. Don't wait on a chat that
+				// Closing a short fit can take time. Don't wait on a model that
 				// became busy, or evict it for a request that went away.
 				if pending.evictIdleOnly && runnerToExpire == pending.evict {
 					if err := pending.ctx.Err(); err != nil {
@@ -605,7 +605,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	loadGpus := gpus
 	var launchOpts api.Options
 	var fitContext bool
-	var residents, chats []*runnerRef
+	var residents []*runnerRef
 	req.evict = nil
 	req.evictIdleOnly = false
 
@@ -637,26 +637,21 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, req.opts)
 
 			if requireFull && !explicitPartialGPUOffload(launchOpts, f) && len(loadGpus) > 0 {
-				residents, chats = s.residentsForLoadLocked(loadGpus)
+				residents = s.residentsForLoadLocked(loadGpus)
 				requireFull = len(residents) > 0
 			}
 			if len(residents) > 0 {
-				// Prefer the new chat's full context over keeping another chat loaded.
-				// Let llama-server fit alongside embedding models between searches.
-				predictedCtx, predictedForLoad := minCtx, minVRAM
-				if fitContext && len(chats) > 0 {
-					predictedCtx, predictedForLoad = maxCtx, maxVRAM
-				}
-				predictedForLoad += batchMemory
+				// Budget for the full context before keeping another model loaded.
+				predictedForLoad := maxVRAM + batchMemory
 				evict := predictedForLoad > freeMemory*80/100
 				// Leave llama-server's 1 GiB per GPU when budgeting for full context.
-				if fitContext && (len(chats) > 0 || len(loadGpus) > 1) {
+				if fitContext {
 					evict = evict || predictedForLoad+uint64(len(loadGpus))*format.GibiByte > freeMemory
 				}
 				slog.Info("checking room alongside loaded models",
 					"evict", evict,
 					"predicted", format.HumanBytes2(predictedForLoad),
-					"predicted_num_ctx", predictedCtx,
+					"predicted_num_ctx", maxCtx,
 					"num_batch", launchOpts.NumBatch,
 					"available", format.HumanBytes2(freeMemory),
 					"gpu_free", format.HumanBytes2(gpuFreeMemory),
@@ -733,10 +728,10 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, requireFull)
 	// The estimate can be low even when all layers are on the GPU.
-	if err == nil && fitContext && !req.fitRetryAttempted && len(chats) > 0 {
+	if err == nil && fitContext && !req.fitRetryAttempted && len(residents) > 0 {
 		fitted := llm.FittedContextLength(llama)
 		if fitted > 0 && fitted < modelTrainContext(f) {
-			req.evict = pickRunnerToUnload(chats, true)
+			req.evict = pickRunnerToUnload(residents, true)
 		}
 		if req.evict != nil {
 			if !s.discardLoading() {
@@ -925,7 +920,8 @@ func limitFit(gpus []ml.DeviceInfo, predicted, available uint64, systemLimited b
 }
 
 // Only runners on the selected devices can free discrete GPU memory.
-func (s *Scheduler) residentsForLoadLocked(gpus []ml.DeviceInfo) (residents, chats []*runnerRef) {
+func (s *Scheduler) residentsForLoadLocked(gpus []ml.DeviceInfo) []*runnerRef {
+	var residents []*runnerRef
 	for _, r := range s.loaded {
 		// A CPU-only llama-server reports an empty device list. A nil list
 		// means the runner's placement is unknown.
@@ -935,11 +931,8 @@ func (s *Scheduler) residentsForLoadLocked(gpus []ml.DeviceInfo) (residents, cha
 			continue
 		}
 		residents = append(residents, r)
-		if m := r.model.Load(); m != nil && m.CheckCapabilities(model.CapabilityCompletion) == nil {
-			chats = append(chats, r)
-		}
 	}
-	return residents, chats
+	return residents
 }
 
 func explicitPartialGPUOffload(opts api.Options, f *gguf.Model) bool {
